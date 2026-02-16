@@ -1,78 +1,150 @@
-import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
-import { CreateAuthDto, LoginAuthDto } from './dto/create-auth.dto';
-import { UpdateAuthDto } from './dto/update-auth.dto';
-import { InjectModel } from '@nestjs/sequelize';
-import { Auth } from './entities/auth.entity';
-import * as bcrypt from 'bcrypt';
-import * as nodemailer from "nodemailer"
-import { JwtService } from '@nestjs/jwt';
+import {
+  BadRequestException,
+  Injectable,
+  InternalServerErrorException,
+  UnauthorizedException,
+} from "@nestjs/common";
+import { CreateAuthDto, LoginAuthDto } from "./dto/create-auth.dto";
+import { UpdateAuthDto } from "./dto/update-auth.dto";
+import { Auth } from "./entities/auth.entity";
+import * as bcrypt from "bcrypt";
+import * as nodemailer from "nodemailer";
+import { JwtService } from "@nestjs/jwt";
+import { InjectRepository } from "@nestjs/typeorm";
+import { Repository } from "typeorm";
+import { VerifyAuthDto } from "./dto/verify.dto";
 
 @Injectable()
 export class AuthService {
+  private transporter: nodemailer.Transporter;
   constructor(
-    @InjectModel(Auth) private authModel: typeof Auth,
-     private jwtService: JwtService
-  ) {}
+    @InjectRepository(Auth) private authRepository: Repository<Auth>,
+    private jwtService: JwtService,
+  ) {
+    this.transporter = nodemailer.createTransport({
+      service: "gmail",
+      auth: {
+        user: "qodirjonmavlonberdiyev7@gmail.com",
+        pass: process.env.APP_KEY,
+      },
+    });
+  }
 
-  private transporter = nodemailer.createTransport({
-    service: "gmail",
-    auth: {
-      user: "qodirjonmavlonberdiyev7@gmail.com",
-      pass: process.env.APP_KEY
+  async register(createAuthDto: CreateAuthDto): Promise<{message: string}> {
+    try {
+      const { username, email, password } = createAuthDto;
+      const foundedUser = await this.authRepository.findOne({
+        where: { email },
+      });
+
+      if (foundedUser) throw new BadRequestException("Email already exsists");
+
+      const hashPassword = await bcrypt.hash(password, 10);
+
+      const code = Array.from({ length: 6 }, () =>
+        Math.floor(Math.random() * 10),
+      ).join("");
+
+      await this.transporter.sendMail({
+        from: "qodirjonmavlonberdiyev7@gmail.com",
+        to: email,
+        subject: "Otp",
+        text: "Simple",
+        html: `<b>${code}</b>`,
+      });
+
+      const time = Date.now() + 120000;
+      const user = this.authRepository.create({
+        username,
+        email,
+        password: hashPassword,
+        otp: code,
+        otpTime: time,
+      });
+
+      await this.authRepository.save(user);
+      return {message: "Registered"}
+    } catch (error) {
+      throw new InternalServerErrorException(error.message);
     }
-  })
-
-  async register(createAuthDto: CreateAuthDto): Promise<Auth> {
-    const {username, email, password} = createAuthDto 
-    const foundedUser = await this.authModel.findOne({where: {email}})
-
-    if(foundedUser) throw new BadRequestException("Email already exsists")
-
-    const hashPassword = await bcrypt.hash(password, 10)  
-
-    const code = Array.from({length: 6}, () => Math.floor(Math.random() * 10)).join("")
-
-    await this.transporter.sendMail({
-      from: "qodirjonmavlonberdiyev7@gmail.com",
-      to: email,
-      subject: "Otp",
-      text: "Simple",
-      html: `<b>${code}</b>`
-    })
-
-    return await this.authModel.create({username,email,password: hashPassword})
   }
-  
-    async login(loginAuthDto: LoginAuthDto): Promise<{message: string} | {token: string}> {
-    const {email, password} = loginAuthDto  
-    const foundedUser = await this.authModel.findOne({where: {email}})
 
-    if(!foundedUser) throw new UnauthorizedException("User not found")
+  async verify(verifyAuthDto: VerifyAuthDto): Promise<{ access_token }> {
+    try {
+      const { email, otp } = verifyAuthDto;
+      const foundedUser = await this.authRepository.findOne({
+        where: { email },
+      });
 
- 
-    const comp = await bcrypt.compare(password, foundedUser.dataValues.password) 
+      if (!foundedUser) throw new BadRequestException("User not found");
 
-    if(comp){
-      return {token: await this.jwtService.signAsync({email: foundedUser.email})}
-    }else {
-      return {message: "Wrong password"}
+      const otpValidation = /^\d{6}$/.test(otp);
+
+      if (!otpValidation) throw new BadRequestException("Wrong otp validation");
+
+      const time = Date.now();
+      if (time > foundedUser.otpTime)
+        throw new BadRequestException("Otp expired");
+
+      if (otp !== foundedUser.otp) throw new BadRequestException("Wrong otp");
+
+      await this.authRepository.update(foundedUser.id, {otp: "", otpTime: 0})
+
+      const payload = { email: foundedUser.email, role: foundedUser.role };
+      const access_token = await this.jwtService.signAsync(payload);
+      return {
+        access_token,
+      };
+    } catch (error) {
+      throw new InternalServerErrorException(error.message);
     }
   }
 
- async  findAll(): Promise<Auth[]>  {
-    return await this.authModel.findAll()
-  }
+      async login(loginAuthDto: LoginAuthDto): Promise<{message: string}> {
+      const {email, password} = loginAuthDto
+      const foundedUser = await this.authRepository.findOne({where: {email}})
 
-  findOne(id: number) {
-    return `This action returns a #${id} auth`;
-  }
+      if(!foundedUser) throw new UnauthorizedException("User not found")
 
-  update(id: number, updateAuthDto: UpdateAuthDto) {
-    return `This action updates a #${id} auth`;
-  }
+      const comp = await bcrypt.compare(password, foundedUser.password)
 
-  async remove(id: number): Promise<boolean> {
-    await this.authModel.destroy({where: {id: +id}})
-    return true
-  }
+      if(comp){
+        const code = Array.from({ length: 6 }, () =>
+        Math.floor(Math.random() * 10),
+      ).join("");
+
+      await this.transporter.sendMail({
+        from: "qodirjonmavlonberdiyev7@gmail.com",
+        to: email,
+        subject: "Otp",
+        text: "Simple",
+        html: `<b>${code}</b>`,
+      });
+
+      const time = Date.now() + 120000
+
+      await this.authRepository.update(foundedUser.id, {otp: code, otpTime: time})
+
+      return {message: "Otp code sent... Please check your email"}
+      }else {
+        return {message: "Wrong password"}
+      }
+    }
+
+  //  async  findAll(): Promise<Auth[]>  {
+  //     return await this.authModel.findAll()
+  //   }
+
+  //   findOne(id: number) {
+  //     return `This action returns a #${id} auth`;
+  //   }
+
+  //   update(id: number, updateAuthDto: UpdateAuthDto) {
+  //     return `This action updates a #${id} auth`;
+  //   }
+
+    async remove(id: number): Promise<boolean> {
+      await this.authRepository.delete(+id)
+      return true
+    }
 }
